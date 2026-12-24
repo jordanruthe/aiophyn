@@ -260,3 +260,395 @@ class TestRunBlockingTimeout:
         asyncio.run(api.async_authenticate())
 
         assert api._token == "new-access-token"
+
+
+# ---------------------------------------------------------------------------
+# Cognito ClientError classification (aiophyn #10)
+# ---------------------------------------------------------------------------
+
+class TestCognitoErrorClassification:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "TooManyRequestsException",
+            "LimitExceededException",
+            "InternalErrorException",
+        ],
+    )
+    def test_transient_cognito_error_during_srp_becomes_request_error(self, code):
+        """Cognito throttling / 5xx ClientErrors are transient, not bad credentials."""
+        api = _make_api(refresh_token=None)
+        err = BotocoreClientError(
+            {"Error": {"Code": code, "Message": "try later"}},
+            "InitiateAuth",
+        )
+
+        async def fake_run_blocking(fn):
+            raise err
+
+        api._run_blocking = fake_run_blocking
+
+        with pytest.raises(RequestError):
+            asyncio.run(api.async_authenticate())
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "TooManyRequestsException",
+            "InternalErrorException",
+        ],
+    )
+    def test_transient_cognito_error_during_refresh_keeps_token_and_raises_request_error(
+        self, code
+    ):
+        """Transient Cognito errors during refresh must not clear the refresh token or hammer SRP."""
+        api = _make_api(refresh_token="rt-existing")
+        srp_called = []
+        err = BotocoreClientError(
+            {"Error": {"Code": code, "Message": "throttled"}},
+            "InitiateAuth",
+        )
+
+        async def fake_run_blocking(fn):
+            if fn == api._authenticate:
+                srp_called.append(True)
+            raise err
+
+        api._run_blocking = fake_run_blocking
+
+        with pytest.raises(RequestError):
+            asyncio.run(api.async_authenticate())
+
+        assert not srp_called
+        assert api._refresh_token == "rt-existing"
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "NotAuthorizedException",
+            "UserNotFoundException",
+            "PasswordResetRequiredException",
+            "UserNotConfirmedException",
+        ],
+    )
+    def test_credential_cognito_errors_raise_authentication_error(self, code):
+        """Genuine Cognito credential errors must still raise AuthenticationError."""
+        api = _make_api(refresh_token=None)
+        err = BotocoreClientError(
+            {"Error": {"Code": code, "Message": "denied"}},
+            "InitiateAuth",
+        )
+
+        async def fake_run_blocking(fn):
+            raise err
+
+        api._run_blocking = fake_run_blocking
+
+        with pytest.raises(AuthenticationError, match=code):
+            asyncio.run(api.async_authenticate())
+
+
+# ---------------------------------------------------------------------------
+# _request() — 401/403 recovery, SRP fallback, leeway & concurrency (aiophyn #10)
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timedelta
+from aiohttp.client_exceptions import ClientResponseError
+
+
+class _FakeResponse:
+    """Minimal async context manager emulating an aiohttp response."""
+
+    def __init__(self, status: int, payload: dict | None = None) -> None:
+        self.status = status
+        self._payload = payload if payload is not None else {"ok": True}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def raise_for_status(self) -> None:
+        if self.status >= 400:
+            raise ClientResponseError(
+                request_info=MagicMock(),
+                history=(),
+                status=self.status,
+                message=f"HTTP {self.status}",
+            )
+
+    async def json(self, content_type=None) -> dict:
+        return self._payload
+
+
+class _FakeSession:
+    """Fake aiohttp.ClientSession returning scripted responses and recording headers."""
+
+    def __init__(self, handler) -> None:
+        self.closed = False
+        self._handler = handler
+        self.calls: list[dict] = []
+
+    def request(self, method: str, url: str, **kwargs):
+        headers = dict(kwargs.get("headers") or {})
+        self.calls.append({"method": method, "url": url, "headers": headers})
+        return self._handler(method, url, headers)
+
+
+class TestRequestAuthRecovery:
+    def test_401_recovers_via_refresh_without_srp(self, monkeypatch):
+        monkeypatch.setattr(api_module, "AUTH_RETRY_DELAY", 0.0)
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "stale-token"
+        api._token_expiration = datetime.now() + timedelta(seconds=3600)
+
+        auth_calls: list[str] = []
+
+        async def fake_run_blocking(fn):
+            auth_calls.append(fn.__name__)
+            return {
+                "AuthenticationResult": {
+                    "AccessToken": "refreshed-token",
+                    "ExpiresIn": 3600,
+                    "IdToken": "refreshed-id",
+                }
+            }
+
+        api._run_blocking = fake_run_blocking
+
+        statuses = iter([401, 200])
+        session = _FakeSession(lambda m, u, h: _FakeResponse(next(statuses)))
+        api._session = session
+
+        result = asyncio.run(api._request("get", "https://api.phyn.com/test"))
+
+        assert result == {"ok": True}
+        assert auth_calls == ["_refresh_token_auth"]
+        assert session.calls[0]["headers"]["Authorization"] == "stale-token"
+        assert session.calls[1]["headers"]["Authorization"] == "refreshed-token"
+
+    def test_401_persisting_after_refresh_falls_back_to_srp_and_recovers(self, monkeypatch):
+        """If REFRESH_TOKEN_AUTH does not clear 401, retry with fresh SRP login."""
+        monkeypatch.setattr(api_module, "AUTH_RETRY_DELAY", 0.0)
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "stale-token"
+        api._token_expiration = datetime.now() + timedelta(seconds=3600)
+
+        auth_calls: list[str] = []
+
+        async def fake_run_blocking(fn):
+            auth_calls.append(fn.__name__)
+            if fn == api._refresh_token_auth:
+                return {
+                    "AuthenticationResult": {
+                        "AccessToken": "refreshed-token",
+                        "ExpiresIn": 3600,
+                        "IdToken": "refreshed-id",
+                    }
+                }
+            return {
+                "AuthenticationResult": {
+                    "AccessToken": "srp-token",
+                    "ExpiresIn": 3600,
+                    "IdToken": "srp-id",
+                    "RefreshToken": "rt-fresh",
+                }
+            }
+
+        api._run_blocking = fake_run_blocking
+
+        statuses = iter([401, 401, 200])
+        session = _FakeSession(lambda m, u, h: _FakeResponse(next(statuses)))
+        api._session = session
+
+        result = asyncio.run(api._request("get", "https://api.phyn.com/test"))
+
+        assert result == {"ok": True}
+        assert auth_calls == ["_refresh_token_auth", "_authenticate"]
+        assert api._refresh_token == "rt-fresh"
+        assert session.calls[2]["headers"]["Authorization"] == "srp-token"
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_persistent_401_or_403_after_valid_srp_raises_request_error(
+        self, status, monkeypatch, caplog
+    ):
+        """If Cognito SRP succeeds yet the endpoint still returns 401/403,
+        credentials are valid and the failure must surface as transient RequestError."""
+        monkeypatch.setattr(api_module, "AUTH_RETRY_DELAY", 0.0)
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "initial-token"
+        api._token_expiration = datetime.now() + timedelta(seconds=3600)
+
+        auth_calls: list[str] = []
+
+        async def fake_run_blocking(fn):
+            auth_calls.append(fn.__name__)
+            token = f"token-{len(auth_calls)}"
+            return {
+                "AuthenticationResult": {
+                    "AccessToken": token,
+                    "ExpiresIn": 3600,
+                    "IdToken": f"id-{len(auth_calls)}",
+                    **({"RefreshToken": "rt-new"} if fn == api._authenticate else {}),
+                }
+            }
+
+        api._run_blocking = fake_run_blocking
+        session = _FakeSession(lambda m, u, h: _FakeResponse(status))
+        api._session = session
+
+        with caplog.at_level("WARNING", logger="aiophyn.api"):
+            with pytest.raises(RequestError, match=str(status)):
+                asyncio.run(api._request("get", "https://api.phyn.com/devices/1/state"))
+
+        assert auth_calls == ["_refresh_token_auth", "_authenticate"]
+        assert len(session.calls) == 3
+        assert any(str(status) in rec.message for rec in caplog.records)
+
+    def test_401_when_srp_rejects_credentials_raises_authentication_error(self, monkeypatch):
+        """If credentials truly changed, the SRP fallback raises AuthenticationError."""
+        monkeypatch.setattr(api_module, "AUTH_RETRY_DELAY", 0.0)
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "old-token"
+        api._token_expiration = datetime.now() + timedelta(seconds=3600)
+
+        bad_creds = BotocoreClientError(
+            {"Error": {"Code": "NotAuthorizedException", "Message": "Incorrect password"}},
+            "InitiateAuth",
+        )
+
+        async def fake_run_blocking(fn):
+            if fn == api._refresh_token_auth:
+                return {
+                    "AuthenticationResult": {
+                        "AccessToken": "refreshed-token",
+                        "ExpiresIn": 3600,
+                        "IdToken": "refreshed-id",
+                    }
+                }
+            raise bad_creds
+
+        api._run_blocking = fake_run_blocking
+        session = _FakeSession(lambda m, u, h: _FakeResponse(401))
+        api._session = session
+
+        with pytest.raises(AuthenticationError):
+            asyncio.run(api._request("get", "https://api.phyn.com/test"))
+
+    def test_no_redundant_second_srp_when_no_refresh_token(self, monkeypatch):
+        """When no refresh token exists, the first retry already uses SRP."""
+        monkeypatch.setattr(api_module, "AUTH_RETRY_DELAY", 0.0)
+        api = _make_api(refresh_token=None)
+        api._token = "old-token"
+        api._token_expiration = datetime.now() + timedelta(seconds=3600)
+
+        auth_calls: list[str] = []
+
+        async def fake_run_blocking(fn):
+            auth_calls.append(fn.__name__)
+            return _auth_result(include_refresh=True)
+
+        api._run_blocking = fake_run_blocking
+        session = _FakeSession(lambda m, u, h: _FakeResponse(403))
+        api._session = session
+
+        with pytest.raises(RequestError):
+            asyncio.run(api._request("get", "https://api.phyn.com/test"))
+
+        assert auth_calls == ["_authenticate"]
+        assert len(session.calls) == 2
+
+    def test_proactive_refresh_within_leeway(self, monkeypatch):
+        """A token within TOKEN_REFRESH_LEEWAY of expiry refreshes proactively."""
+        monkeypatch.setattr(api_module, "TOKEN_REFRESH_LEEWAY", 120.0)
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "expiring-soon"
+        api._token_expiration = datetime.now() + timedelta(seconds=60)
+
+        auth_calls: list[str] = []
+
+        async def fake_run_blocking(fn):
+            auth_calls.append(fn.__name__)
+            return _auth_result(include_refresh=False)
+
+        api._run_blocking = fake_run_blocking
+        session = _FakeSession(lambda m, u, h: _FakeResponse(200))
+        api._session = session
+
+        asyncio.run(api._request("get", "https://api.phyn.com/test"))
+
+        assert auth_calls == ["_refresh_token_auth"]
+        assert session.calls[0]["headers"]["Authorization"] == "new-access-token"
+
+    def test_concurrent_expired_requests_serialize_refresh_and_never_omit_auth_header(self):
+        """Concurrent _request() calls on an expired token must run only one
+        Cognito refresh and never send a request without Authorization."""
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "old-token"
+        api._token_expiration = datetime.now() - timedelta(seconds=1)
+
+        auth_calls = 0
+
+        async def fake_run_blocking(fn):
+            nonlocal auth_calls
+            auth_calls += 1
+            await asyncio.sleep(0.05)
+            return _auth_result(include_refresh=False)
+
+        api._run_blocking = fake_run_blocking
+        session = _FakeSession(lambda m, u, h: _FakeResponse(200))
+        api._session = session
+
+        async def run_concurrent():
+            return await asyncio.gather(
+                api._request("get", "https://api.phyn.com/a"),
+                api._request("get", "https://api.phyn.com/b"),
+                api._request("get", "https://api.phyn.com/c"),
+            )
+
+        results = asyncio.run(run_concurrent())
+
+        assert len(results) == 3
+        assert auth_calls == 1
+        assert all(
+            call["headers"].get("Authorization") == "new-access-token"
+            for call in session.calls
+        )
+
+    def test_concurrent_401_requests_deduplicate_reauth(self, monkeypatch):
+        """Two concurrent requests hitting 401 with the same stale token should
+        trigger only a single Cognito refresh."""
+        monkeypatch.setattr(api_module, "AUTH_RETRY_DELAY", 0.0)
+        api = _make_api(refresh_token="rt-existing")
+        api._token = "stale-token"
+        api._token_expiration = datetime.now() + timedelta(seconds=3600)
+
+        auth_calls = 0
+
+        async def fake_run_blocking(fn):
+            nonlocal auth_calls
+            auth_calls += 1
+            await asyncio.sleep(0.05)
+            return _auth_result(include_refresh=False)
+
+        api._run_blocking = fake_run_blocking
+
+        def handler(method, url, headers):
+            if headers.get("Authorization") == "stale-token":
+                return _FakeResponse(401)
+            return _FakeResponse(200)
+
+        session = _FakeSession(handler)
+        api._session = session
+
+        async def run_concurrent():
+            return await asyncio.gather(
+                api._request("get", "https://api.phyn.com/a"),
+                api._request("get", "https://api.phyn.com/b"),
+            )
+
+        results = asyncio.run(run_concurrent())
+
+        assert results == [{"ok": True}, {"ok": True}]
+        assert auth_calls == 1
