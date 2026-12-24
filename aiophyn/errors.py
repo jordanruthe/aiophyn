@@ -14,7 +14,7 @@ class RequestError(PhynError):
 
 
 class AuthenticationError(PhynError):
-    """Raised when (re-)authentication fails or a request stays unauthorized."""
+    """Raised when the authentication service rejects the credentials."""
 
     ...
 

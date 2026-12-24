@@ -262,18 +262,20 @@ class API:
                             continue
 
                     if err.status in (401, 403):
+                        error_type = (err.headers or {}).get("x-amzn-ErrorType", "unknown")
                         if _auth_retry:
                             _LOGGER.warning(
-                                "HTTP %s requesting %s persisted after re-authentication; "
+                                "HTTP %s (%s) requesting %s persisted after re-authentication; "
                                 "treating as transient RequestError",
                                 err.status,
+                                error_type,
                                 url,
                             )
                             raise RequestError(
-                                f"HTTP {err.status} requesting {url} after re-authentication"
+                                f"HTTP {err.status} ({error_type}) requesting {url} after re-authentication"
                             ) from err
                         raise RequestError(
-                            f"HTTP {err.status} requesting {url}"
+                            f"HTTP {err.status} ({error_type}) requesting {url}"
                         ) from err
                     raise RequestError(
                         f"There was an error while requesting {url}"
